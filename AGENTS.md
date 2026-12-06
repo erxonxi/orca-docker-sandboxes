@@ -7,19 +7,19 @@ orca-sbx is an Orca plugin (plugin id `sbx-workspaces`, repository `https://gith
 Run all of it before saying a change works; each command must exit 0.
 
 ```sh
-orca plugin validate . && orca plugin check . && orca plugin test .   # test also runs the five shell suites
-bash tests/shims.sh && bash tests/daemon.sh && bash tests/broker.sh && bash tests/launch.sh && bash tests/build.sh
-uvx --from shellcheck-py shellcheck -x -P SCRIPTDIR sandbox/orca-sbx-run sandbox/orca-sbx-ensure sandbox/orca-sbx-remove sandbox/orca-sbx-adopt sandbox/orca-sbx-common.sh sandbox/bin/orca-sbx-entry sandbox/shims/* tests/*.sh templates/node/build
+orca plugin validate . && orca plugin check . && orca plugin test .   # test also runs the six shell suites
+bash tests/shims.sh && bash tests/daemon.sh && bash tests/broker.sh && bash tests/launch.sh && bash tests/build.sh && bash tests/worker.sh
+uvx --from shellcheck-py shellcheck -x -P SCRIPTDIR sandbox/orca-sbx-run sandbox/orca-sbx-ensure sandbox/orca-sbx-remove sandbox/orca-sbx-adopt sandbox/orca-sbx-worker sandbox/orca-sbx-common.sh sandbox/bin/orca-sbx-entry sandbox/shims/* tests/*.sh templates/node/build
 python3 -m py_compile sandbox/*.py sandbox/bin/orca
 ```
 
-`orca plugin types .` writes the ignored `.orca/types/`. CI (`.github/workflows/ci.yml`) runs shellcheck (pinned to shellcheck-py 0.11.0.1: the runner's own 0.9.0 reports info-level findings), the five shell suites and `py_compile`. It does not run `orca plugin validate/check/test`: the Orca CLI ships with the desktop app and cannot be installed on a runner, so run those locally.
+`orca plugin types .` writes the ignored `.orca/types/`. CI (`.github/workflows/ci.yml`) runs shellcheck (pinned to shellcheck-py 0.11.0.1: the runner's own 0.9.0 reports info-level findings), the six shell suites and `py_compile`. It does not run `orca plugin validate/check/test`: the Orca CLI ships with the desktop app and cannot be installed on a runner, so run those locally.
 
 ## Layout
 
 - `orca-plugin.json`: manifest. `src/worker.ts` is the worker (hook `agent.launch.before`, event `workspace.removed`, panel requests); `src/panel.tsx` is the panel; `src/protocol.ts` declares their contract.
 - `src/sandboxed-launch.ts`: pure rules (which launches, sandbox names, command rewriting). `src/sandboxes.ts` (it deletes through `orca-sbx-remove`, never `sbx rm` directly) and `src/bots.ts` are the only doors to `sbx` and to the `orca` CLI; tests replace them.
-- `sandbox/`: host scripts (`orca-sbx-run`, `orca-sbx-ensure`, `orca-sbx-remove`, `orca-sbx-adopt`, `orca-broker.py`, helpers) and in-sandbox scripts (`bin/`, mounted read-only at `/opt/orca-sbx`). `sandbox/shims/<agent>` keep the process name `claude`/`codex` so Orca recognises the agent; their `#!/bin/bash` is deliberate (through `env` the process would be named `bash`).
+- `sandbox/`: host scripts (`orca-sbx-run`, `orca-sbx-ensure`, `orca-sbx-remove`, `orca-sbx-adopt`, `orca-sbx-worker` (the one command bots call to start a worker inside a sandbox: it only starts and checks, it never creates or removes a sandbox; it removes only the workspace or terminal its own run created), `orca-broker.py`, helpers) and in-sandbox scripts (`bin/`, mounted read-only at `/opt/orca-sbx`). `sandbox/shims/<agent>` keep the process name `claude`/`codex` so Orca recognises the agent; their `#!/bin/bash` is deliberate (through `env` the process would be named `bash`).
 - `templates/node/`: Dockerfile and `build` script for the Node + pnpm template (README, "Node and pnpm in the sandbox"). `orca-sbx-ensure` reads the configured template (`configured_template` in `orca-sbx-common.sh`) and the template is part of the ownership record `owned/<name>` (format 1, in `orca-sbx-common.sh`: `write_record`, `read_record`). Before `sbx create` only the pending marker `owned/<name>.creating` (with the template) is written; the record is written after `sbx create`, once the id is known, and the marker is removed last; `orca-sbx-entry` adds the GitHub SSH to HTTPS rewrite.
 - `tests/*.sh`: shell suites against fake `sbx`/`orca`; each creates its fixture with `mktemp -d` and removes it.
 - `docs/technical-report.md`: findings and history; update it when behaviour changes.

@@ -30,7 +30,7 @@ jobs:
       - name: shellcheck
         run: >
           shellcheck -x -P SCRIPTDIR
-          sandbox/orca-sbx-run sandbox/orca-sbx-ensure sandbox/orca-sbx-remove sandbox/orca-sbx-adopt sandbox/orca-sbx-common.sh
+          sandbox/orca-sbx-run sandbox/orca-sbx-ensure sandbox/orca-sbx-remove sandbox/orca-sbx-adopt sandbox/orca-sbx-worker sandbox/orca-sbx-common.sh
           sandbox/bin/orca-sbx-entry sandbox/shims/* tests/*.sh templates/node/build
       - name: Shell suites
         run: |
@@ -38,6 +38,7 @@ jobs:
           bash tests/daemon.sh
           bash tests/broker.sh
           bash tests/launch.sh
+          bash tests/worker.sh
           bash tests/build.sh
       - name: Python syntax
         run: python3 -m py_compile sandbox/*.py sandbox/bin/orca

@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# Starts a worker of a bot inside the Docker Sandbox of its own workspace, in one call.
+#
+#   orca-sbx-worker --repo <selector> --agent <claude|codex> --name <name> --spec-file <path>
+#                   [--item <n>] [--base-branch <ref>] [--for <message id>] [--model <id>]
+#                   [--allow-unsandboxed]
+#   orca-sbx-worker --existing-worktree <selector> --agent <claude|codex> --spec-file <path> [...]
+#   orca-sbx-worker install [--dir <folder>]
+#
+# `orca orchestration worker-start --worktree new-child` starts a chat session, which does not go
+# through the launch hook of orca-sbx (stablyai/orca#26879), so the worker would run on the host.
+# The flow that does go through it has two steps, and this command is that flow:
+#   1. `orca worktree create --agent <agent> --surface terminal --setup skip` (or, with
+#      --existing-worktree, `orca agent launch`): the agent starts in a terminal of the workspace;
+#   2. wait until it is idle, check that it runs inside its sandbox, and only then hand it the
+#      task with `orca orchestration worker-start --terminal <handle>`.
+# The task is never typed into the terminal, and it is not handed over before the sandbox is
+# confirmed: a worker that would run outside is stopped before it has read the task.
+#
+# stdout, one `key: value` per line, in this order:
+#   worktree-id, worktree-path, terminal, dispatch-id, sandbox (inside|outside), sandbox-name
+# Everything else goes to stderr. Exit status: 0 started, 2 bad arguments, 3 the sandbox could not
+# be confirmed (and --allow-unsandboxed was not given), 4 the agent stopped at a start-up menu,
+# 1 anything else. On a failure, what this run created (and nothing else) is removed.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+# shellcheck source=orca-sbx-common.sh
+source "$HERE/orca-sbx-common.sh"
+
+CALL_TIMEOUT=${ORCA_SBX_WORKER_CALL_TIMEOUT:-60}
+# The first launch of a workspace creates its sandbox (an image may be pulled; orca-sbx-ensure
+# allows that 900 s), so the agent takes a while to reach its prompt.
+IDLE_TIMEOUT=${ORCA_SBX_WORKER_IDLE_TIMEOUT:-1200}
+CONFIRM_TIMEOUT=${ORCA_SBX_WORKER_CONFIRM_TIMEOUT:-30}
+# The wait for the prompt is made of waits this long, and the screen is read between them: an
+# agent that failed to start is reported at once instead of after IDLE_TIMEOUT.
+POLL_SECONDS=${ORCA_SBX_WORKER_POLL:-20}
+SPEC_MAX_BYTES=1048576
+
+# What an agent shows before its first prompt when it needs an answer from a person.
+LAUNCH_FAILED='orca-sbx: error:|The agent is NOT running'
+STARTUP_MENU='Bypass Permissions mode|By proceeding, you accept|Yes, I accept|trust the files|trust this folder|Do you trust|Choose the text style|Select login method|Press Enter to continue|Allow Codex to work'
+
+EXIT_USAGE=2 EXIT_SANDBOX=3 EXIT_MENU=4
+
+usage() {
+  cat <<'EOF'
+usage: orca-sbx-worker --repo <selector> --agent <claude|codex> --name <name> --spec-file <path> [options]
+       orca-sbx-worker --existing-worktree <selector> --agent <claude|codex> --spec-file <path> [options]
+       orca-sbx-worker install [--dir <folder>]
+
+  --repo <selector>              project of the new workspace (id:<id>, name:<name> or path:<path>)
+  --name <name>                  name of the new workspace (letters, digits, . _ -)
+  --existing-worktree <selector> use a workspace that exists instead of creating one
+  --agent claude|codex           the agent of the worker
+  --spec-file <path>             the task, a regular file of at most 1 MiB
+  --item <n>                     link the worker to item <n> of your chat
+  --base-branch <ref>            base of the new workspace
+  --for <message id>             link the worker to the question it answers
+  --model <id>                   model of the agent
+  --allow-unsandboxed            go on when the project is not sandboxed (default: fail)
+
+install links this command into a folder on PATH (default ~/.local/bin).
+EOF
+}
+
+usage_error() {
+  printf 'orca-sbx-worker: %s\n' "$*" >&2
+  printf "run 'orca-sbx-worker --help' for the options\n" >&2
+  exit "$EXIT_USAGE"
+}
+
+# --- install --------------------------------------------------------------------------------
+# A symlink, made only when asked: the plugin lives in a folder that changes with its version,
+# the link is what stays. It replaces a link of this command, never anything else.
+install_link() {
+  local dir=${HOME:?}/.local/bin target link current
+  while (( $# > 0 )); do
+    case "$1" in
+      --dir) [[ $# -ge 2 ]] || usage_error "--dir needs a folder"; dir=$2; shift 2 ;;
+      *) usage_error "install: unknown option '$1'" ;;
+    esac
+  done
+  [[ -d $dir ]] || die "the folder $dir does not exist"
+  target=$HERE/orca-sbx-worker
+  link=$dir/orca-sbx-worker
+  if [[ -L $link ]]; then
+    current=$(readlink -- "$link")
+    [[ ${current##*/} == orca-sbx-worker ]] || die "$link is a link to something else ($current); not replacing it"
+  elif [[ -e $link ]]; then
+    die "$link exists and is not a link; not replacing it"
+  fi
+  ln -sfn -- "$target" "$link"
+  printf 'linked %s -> %s\n' "$link" "$target"
+  case ":$PATH:" in *":$dir:"*) ;; *) warn "$dir is not in PATH" ;; esac
+}
+
+case "${1:-}" in
+  install) shift; install_link "$@"; exit 0 ;;
+  -h | --help) usage; exit 0 ;;
+esac
+
+# --- arguments ------------------------------------------------------------------------------
+repo='' name='' existing='' agent='' spec_file='' item='' base_branch='' for_message='' model=''
+allow_unsandboxed=''
+
+# A value must never be read as a flag by orca, and must be one plain line.
+plain_value() { # option value pattern description
+  [[ $2 =~ $3 ]] || usage_error "$1 $4"
+}
+
+SELECTOR_PATTERN='^[A-Za-z0-9_][^[:cntrl:]]{0,511}$'
+NAME_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+REF_PATTERN='^[A-Za-z0-9][A-Za-z0-9._/@-]{0,199}$'
+MODEL_PATTERN='^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99}$'
+MESSAGE_PATTERN='^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$'
+
+set_once() { # variable option value
+  [[ -z ${!1} ]] || usage_error "$2 was given twice"
+  printf -v "$1" '%s' "$3"
+}
+
+while (( $# > 0 )); do
+  option=$1
+  case "$option" in
+    --allow-unsandboxed) allow_unsandboxed=1; shift; continue ;;
+    --repo | --name | --existing-worktree | --agent | --spec-file | --item | --base-branch | --for | --model) ;;
+    *) usage_error "unknown option '$option'" ;;
+  esac
+  [[ $# -ge 2 ]] || usage_error "$option needs a value"
+  value=$2
+  shift 2
+  case "$option" in
+    --repo) plain_value "$option" "$value" "$SELECTOR_PATTERN" "must be a selector such as name:<project>, one line, not starting with '-'"; set_once repo "$option" "$value" ;;
+    --name) plain_value "$option" "$value" "$NAME_PATTERN" "must be letters, digits, '.', '_' or '-' (at most 64), not starting with a symbol"; set_once name "$option" "$value" ;;
+    --existing-worktree) plain_value "$option" "$value" "$SELECTOR_PATTERN" "must be a selector such as id:<id>, one line, not starting with '-'"; set_once existing "$option" "$value" ;;
+    --agent) [[ $value == claude || $value == codex ]] || usage_error "--agent must be claude or codex, not '$value'"; set_once agent "$option" "$value" ;;
+    --spec-file) set_once spec_file "$option" "$value" ;;
+    --item) plain_value "$option" "$value" '^[0-9]{1,9}$' "must be a number"; set_once item "$option" "$value" ;;
+    --base-branch) plain_value "$option" "$value" "$REF_PATTERN" "must be a branch or ref name, not starting with '-'"; [[ $value != *..* ]] || usage_error "--base-branch must not contain '..'"; set_once base_branch "$option" "$value" ;;
+    --for) plain_value "$option" "$value" "$MESSAGE_PATTERN" "must be a message id"; set_once for_message "$option" "$value" ;;
+    --model) plain_value "$option" "$value" "$MODEL_PATTERN" "must be a model id, not starting with '-'"; set_once model "$option" "$value" ;;
+  esac
+done
+
+[[ -n $agent ]] || usage_error "--agent is required"
+[[ -n $spec_file ]] || usage_error "--spec-file is required"
+if [[ -n $existing ]]; then
+  [[ -z $repo && -z $name && -z $base_branch ]] || usage_error "--existing-worktree cannot be combined with --repo, --name or --base-branch"
+else
+  [[ -n $repo ]] || usage_error "--repo is required (or --existing-worktree)"
+  [[ -n $name ]] || usage_error "--name is required (or --existing-worktree)"
+fi
+
+# The task file is checked before anything is created: it must be a plain, readable, non-empty
+# file, named by an absolute path (a relative one could be read as a flag, '-' as standard input).
+[[ $spec_file != - && $spec_file != *$'\n'* ]] || usage_error "--spec-file must be the path of a file"
+[[ -f $spec_file && -r $spec_file ]] || usage_error "--spec-file $spec_file is not a readable file"
+spec_file=$(readlink -f -- "$spec_file")
+spec_size=$(stat -c %s -- "$spec_file") || usage_error "cannot read the size of --spec-file"
+(( spec_size > 0 )) || usage_error "--spec-file is empty"
+(( spec_size <= SPEC_MAX_BYTES )) || usage_error "--spec-file is larger than 1 MiB"
+
+preflight sbx python3 timeout
+
+# --- orca -----------------------------------------------------------------------------------
+resolve_orca() {
+  local candidate
+  for candidate in "${ORCA_CLI_COMMAND:-}" "${ORCA_USER_DATA_PATH:+$ORCA_USER_DATA_PATH/linux-orca-cli-shim/orca}" \
+      "$HOME/.config/orca/linux-orca-cli-shim/orca"; do
+    [[ -n $candidate && -x $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  command -v orca
+}
+ORCA=$(resolve_orca) || die "the orca command was not found (set ORCA_CLI_COMMAND or put orca in PATH)"
+
+# orca_call <seconds> <args...>: bounded, never reads the terminal. Leaves what orca printed in
+# $reply (stdout) and $reply_err (stderr) and returns its status. It runs orca in the background
+# and waits for it, so that a signal for this script is handled at once instead of after the call.
+work=$(mktemp -d "${TMPDIR:-/tmp}/orca-sbx-worker.XXXXXXXX")
+call_pid=''
+reply='' reply_err=''
+orca_call() {
+  local seconds=$1 status=0
+  shift
+  timeout --kill-after=5 "$seconds" "$ORCA" "$@" </dev/null >"$work/out" 2>"$work/err" &
+  call_pid=$!
+  wait "$call_pid" || status=$?
+  call_pid=''
+  reply=$(<"$work/out")
+  reply_err=$(<"$work/err")
+  return "$status"
+}
+# Both streams, for a message.
+reply_all() { printf '%s%s%s' "$reply" "${reply_err:+ }" "$reply_err"; }
+
+json_first() { python3 "$HERE/orca-sbx-state.py" json-first "$@"; }
+
+# --- sandbox name and state -----------------------------------------------------------------
+# The same name sandboxNameFor (src/sandboxed-launch.ts) gives: tests/worker.sh and
+# src/sandbox-scripts.test.ts keep the two apart from drifting.
+sandbox_name_for() { # workspace-path agent
+  local path=$1 trimmed folder readable hash
+  trimmed=${path%"${path##*[!/]}"}
+  folder=${trimmed##*/}
+  readable=$(printf '%s' "$folder" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-30 | sed -E 's/-+$//')
+  hash=$(printf '%s' "$path" | sha256sum | cut -c1-10)
+  printf 'orcasbx-%s-%s-%s\n' "${readable:-workspace}" "$2" "$hash"
+}
+
+# agent_markers <sandbox>: the live agents of the sandbox, one marker (pid) per line.
+agent_markers() {
+  local marker
+  live_agents "$1" >/dev/null
+  for marker in "$(agents_dir "$1")"/*; do
+    [[ -e $marker ]] && printf '%s\n' "${marker##*/}"
+  done
+  return 0
+}
+
+# sandbox_running <sandbox>: whether sbx lists it as running. It never starts the daemon: a
+# `sbx` call that does would start it inside this terminal's scope (see start_daemon).
+sandbox_running() {
+  local listing status
+  daemon_running || return 1
+  listing=$(sbx_admin ls --json 2>/dev/null) || return 1
+  status=$(python3 "$HERE/orca-sbx-state.py" sandbox-status "$1" <<<"$listing" 2>/dev/null) || return 1
+  [[ $status == running ]]
+}
+
+# --- what this run created, and cleaning it up ---------------------------------------------
+created_worktree=''   # the id orca gave a workspace created by this run
+created_terminal=''   # the handle of a terminal opened by this run
+succeeded=''
+
+cleanup_created() {
+  [[ -z $created_terminal ]] || orca_call "$CALL_TIMEOUT" terminal close --terminal "$created_terminal" ||
+    warn "could not close the terminal $created_terminal; close it by hand"
+  if [[ -n $created_worktree ]]; then
+    # Closing the terminal ends the agent; the plugin then removes the sandbox of the workspace
+    # (under its own rules) when Orca reports the workspace as removed.
+    orca_call "$CALL_TIMEOUT" worktree rm --worktree "id:$created_worktree" --force ||
+      warn "could not remove the workspace $created_worktree that this run created; remove it by hand with: orca worktree rm --worktree id:$created_worktree --force"
+  fi
+}
+
+# shellcheck disable=SC2329  # runs from the EXIT trap
+on_exit() {
+  local status=$?
+  trap - EXIT
+  [[ -z $call_pid ]] || { kill "$call_pid" 2>/dev/null || true; wait "$call_pid" 2>/dev/null || true; call_pid=''; }
+  [[ -n $succeeded ]] || cleanup_created
+  rm -rf -- "$work"
+  exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# --- step 1: the agent starts in a terminal -------------------------------------------------
+worktree_id='' worktree_path='' handle='' sandbox='' kind=''
+before_markers=''
+
+if [[ -n $existing ]]; then
+  orca_call "$CALL_TIMEOUT" worktree show --worktree "$existing" --json || die "could not find the workspace $existing: $(reply_all)"
+  shown=$reply
+  worktree_id=$(json_first result.worktree.id result.id <<<"$shown") || die "orca did not report the id of $existing"
+  worktree_path=$(json_first result.worktree.path result.path <<<"$shown") || die "orca did not report the path of $existing"
+  sandbox=$(sandbox_name_for "$worktree_path" "$agent")
+  before_markers=$(agent_markers "$sandbox")
+  launch_args=(agent launch --agent "$agent" --worktree "id:$worktree_id" --surface terminal)
+else
+  launch_args=(worktree create --repo "$repo" --name "$name" --agent "$agent" --surface terminal --setup skip)
+  [[ -z $base_branch ]] || launch_args+=(--base-branch "$base_branch")
+fi
+[[ -z $model ]] || launch_args+=(--model "$model")
+
+printf 'orca-sbx-worker: starting %s in a terminal...\n' "$agent" >&2
+if ! orca_call "$CALL_TIMEOUT" "${launch_args[@]}" --json; then
+  # A reply that was lost may still have created the workspace: nothing is known to be ours.
+  die "orca could not start the agent: $(reply_all)"
+fi
+launched=$reply
+if [[ -z $existing ]]; then
+  worktree_id=$(json_first result.worktree.id result.launch.worktreeId <<<"$launched") || die "orca did not report the id of the workspace it created: $launched"
+  created_worktree=$worktree_id
+  worktree_path=$(json_first result.worktree.path <<<"$launched") || die "orca did not report the path of the workspace it created"
+  sandbox=$(sandbox_name_for "$worktree_path" "$agent")
+fi
+handle=$(json_first result.launch.outcome.handle result.outcome.handle result.agentTerminalHandle <<<"$launched") ||
+  die "orca did not open a terminal for the agent (a chat session is not sandboxed): $launched"
+kind=$(json_first result.launch.outcome.kind result.outcome.kind <<<"$launched" || true)
+[[ -z $kind || $kind == terminal ]] || die "orca started the agent as '$kind', not in a terminal: $launched"
+[[ -z $existing ]] || created_terminal=$handle
+
+# --- step 2: wait for the prompt, look at the screen, confirm the sandbox -------------------
+deadline=$((SECONDS + IDLE_TIMEOUT))
+until orca_call $((POLL_SECONDS + 15)) terminal wait --terminal "$handle" --for tui-idle --timeout-ms $((POLL_SECONDS * 1000)); do
+  if orca_call "$CALL_TIMEOUT" terminal read --terminal "$handle" --screen && grep -Eq -- "$LAUNCH_FAILED" <<<"$reply"; then
+    die "the agent did not start (terminal $handle). Screen:"$'\n'"$reply"
+  fi
+  (( SECONDS < deadline )) || die "the agent did not become idle in $IDLE_TIMEOUT s (terminal $handle)"
+done
+
+orca_call "$CALL_TIMEOUT" terminal read --terminal "$handle" --screen || die "could not read the terminal $handle: $(reply_all)"
+screen=$reply
+if grep -Eiq -- "$STARTUP_MENU" <<<"$screen"; then
+  printf 'orca-sbx-worker: the agent is waiting at a start-up menu; nothing was accepted for it. Screen:\n%s\n' "$screen" >&2
+  printf 'orca-sbx-worker: answer it once yourself (start %s in this project by hand), then run this command again.\n' "$agent" >&2
+  exit "$EXIT_MENU"
+fi
+
+confirmed=''
+for ((attempt = 0; attempt < CONFIRM_TIMEOUT; attempt++)); do
+  if sandbox_running "$sandbox" && [[ -n $(comm -13 <(sort <<<"$before_markers") <(agent_markers "$sandbox" | sort)) ]]; then
+    confirmed=1
+    break
+  fi
+  sleep 1
+done
+
+if [[ -z $confirmed ]]; then
+  if [[ -z $allow_unsandboxed ]]; then
+    {
+      printf 'orca-sbx-worker: the agent of %s is not running inside a sandbox (expected %s); the task was not handed over.\n' "$worktree_path" "$sandbox"
+      printf 'orca-sbx-worker: add the project to "Sandboxed projects" in the Sandbox Workspaces plugin settings of Orca, or pass --allow-unsandboxed to run it on the host.\n'
+    } >&2
+    exit "$EXIT_SANDBOX"
+  fi
+  warn "running outside a sandbox because of --allow-unsandboxed"
+  sandbox=''
+fi
+
+# --- hand over the task ---------------------------------------------------------------------
+start_args=(orchestration worker-start --terminal "$handle" --spec-file "$spec_file")
+[[ -z $item ]] || start_args+=(--item "$item")
+[[ -z $for_message ]] || start_args+=(--for "$for_message")
+orca_call "$CALL_TIMEOUT" "${start_args[@]}" --json || die "worker-start failed: $(reply_all)"
+started=$reply
+dispatch=$(json_first result.dispatch.id result.dispatchId result.dispatch_id result.task.dispatchId <<<"$started" || true)
+if [[ -z $dispatch ]]; then
+  warn "orca did not report a dispatch id"
+  dispatch='-'
+fi
+
+succeeded=1
+printf 'worktree-id: %s\n' "$worktree_id"
+printf 'worktree-path: %s\n' "$worktree_path"
+printf 'terminal: %s\n' "$handle"
+printf 'dispatch-id: %s\n' "$dispatch"
+if [[ -n $sandbox ]]; then
+  printf 'sandbox: inside\nsandbox-name: %s\n' "$sandbox"
+else
+  printf 'sandbox: outside\nsandbox-name: -\n'
+fi
