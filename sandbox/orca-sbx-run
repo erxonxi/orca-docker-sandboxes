@@ -35,6 +35,17 @@ if [[ ${1:-} == */"$KIT" ]]; then
   shift
   set -- "$KIT" "$@"
 fi
+# Orca adds its own options (such as `--plugin-dir <folder>` for Claude's agent view) right after
+# the first word of the launch command, and that word is the shim: the agent's name comes after
+# them. Put them behind the name, where the agent takes them.
+if [[ ${1:-} == -* ]]; then
+  for ((position = 2; position <= $#; position++)); do
+    if [[ ${!position} == "$KIT" || ${!position} == */"$KIT" ]]; then
+      set -- "$KIT" "${@:1:position-1}" "${@:position+1}"
+      break
+    fi
+  done
+fi
 set -- "${assignments[@]}" "$@"
 
 allow_host_port() {

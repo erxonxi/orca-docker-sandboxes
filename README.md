@@ -94,21 +94,79 @@ The hook only rewrites a launch when every condition below holds. Anything else 
 | SSH, WSL and remote-runtime workspaces | No |
 | Projects not in the setting | No |
 | Sessions resumed or restored by Orca | No: restores bypass the hook |
-| `orca orchestration worker-start --worktree new-child` run by a bot | No: in Orca 1.4.291 it always starts a chat session. Use the two-step flow below |
+| `orca orchestration worker-start --worktree new-child` run by a bot | No: in Orca 1.4.291 it always starts a chat session. Use `orca-sbx-worker` ([Using it from bots](#using-it-from-bots)) |
 
 When the hook itself fails (for example `workspace.list` errors), the launch continues on the host.
 
-### Workers of bots: two steps
+## Using it from bots
 
-Until [`stablyai/orca#26879`](https://github.com/stablyai/orca/issues/26879) lets `worker-start` pick a terminal surface, a bot that wants an isolated worker creates the workspace in a terminal first and hands the task to that terminal:
+A bot that starts workers must use one command, `orca-sbx-worker`, instead of `orca orchestration worker-start --worktree new-child --agent …`.
+
+**Why `new-child` is not enough.** `worker-start --worktree new-child` always starts the worker as a chat session in Orca 1.4.291, and Orca does not fire the launch hook for chat sessions ([`stablyai/orca#26879`](https://github.com/stablyai/orca/issues/26879)): the worker runs on the host, outside the sandbox, without any sign of it. The flow that does reach the hook has two steps: create the workspace with the agent in a **terminal**, wait until it is idle, and hand it the task with `worker-start --terminal` (Orca's rule for bots: the task is never typed into the terminal, and a workspace created with `--agent` is never driven by keystrokes afterwards). `orca-sbx-worker` is that flow in one call, plus the check that the agent really is inside its sandbox before it gets the task.
 
 ```sh
-orca worktree create --repo name:<project> --name <name> --agent codex --surface terminal --setup skip --json
-orca terminal wait --terminal <handle> --for tui-idle
-orca orchestration worker-start --terminal <handle> --spec "<task>" --json
+orca-sbx-worker --repo name:my-project --agent codex --name fix-login --spec-file /ws/specs/fix-login.md --item 12
 ```
 
-Take `<handle>` from `result.launch.outcome.handle` of the first command. The sandbox's agent keeps the process name `codex` (or `claude`), which is what lets Orca accept it in `worker-start --terminal`.
+| Option | |
+|---|---|
+| `--repo <selector>` | Project of the new workspace: `name:<project>`, `id:<id>` or `path:<path>`. |
+| `--name <name>` | Name of the new workspace (letters, digits, `.`, `_`, `-`; at most 64). |
+| `--agent claude\|codex` | The only agents that run in a sandbox. |
+| `--spec-file <path>` | The task: a regular file of at most 1 MiB (never `-`). |
+| `--item <n>`, `--for <message id>` | Passed to `worker-start` to link the worker to your item or question. |
+| `--base-branch <ref>`, `--model <id>` | Passed to `worktree create`. |
+| `--existing-worktree <selector>` | Start the agent in a workspace that exists (`orca agent launch`) instead of creating one; replaces `--repo`, `--name` and `--base-branch`. |
+| `--allow-unsandboxed` | Go on when the project is not sandboxed (see below). Without it the command fails. |
+
+Both the workspace and its terminal are ordinary Orca ones: they show in the sidebar and in `orca worktree ps`, and the workspace is a child of the caller's, like any other. On success stdout has exactly these lines, in this order (everything else goes to stderr):
+
+```
+worktree-id: <repo-id>::<path>
+worktree-path: <path>
+terminal: <handle>
+dispatch-id: <id>
+sandbox: inside
+sandbox-name: orcasbx-<workspace>-<agent>-<hash>
+```
+
+**It checks, it does not assume.** After the agent is idle and before it gets the task, the command asks `sbx` whether the sandbox of that workspace is running and whether an agent of this run has joined it (the marker `orca-sbx-run` leaves). If not, it exits with status 3 and removes the workspace it just created: the task was never handed over. The message says what to do: add the project to **Sandboxed projects** in the plugin's settings. `--allow-unsandboxed` is the explicit way to run on the host anyway, and the output then says `sandbox: outside`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Started. |
+| 1 | Anything else (orca or `sbx` failed, timeout, the agent started as a chat). |
+| 2 | Bad arguments, refused before `orca` is called. |
+| 3 | The sandbox could not be confirmed and `--allow-unsandboxed` was not given. |
+| 4 | The agent stopped at a start-up menu. It prints the screen and **accepts nothing for you**: answer it once by hand (start the agent in that project yourself), then run the command again. The Bypass Permissions notice of Claude does not appear: the kit starts it inside the sandbox with the prompts off. |
+
+Every `orca` and `sbx` call has a timeout (`ORCA_SBX_WORKER_CALL_TIMEOUT`, 60 s; waiting for the prompt `ORCA_SBX_WORKER_IDLE_TIMEOUT`, 1200 s, because the first launch of a workspace creates its sandbox; confirming `ORCA_SBX_WORKER_CONFIRM_TIMEOUT`, 30 s). When something fails half way, it removes only what this run created, by the id `orca` returned (never by pattern), and the plugin removes the sandbox of a removed workspace as always. It never creates or removes a sandbox itself.
+
+### How bots call it
+
+The plugin lives in a folder that changes with its version, so the command is installed as a link in a folder on `PATH`. Nothing is installed on its own; run this once (and again after updating the plugin, which moves the target):
+
+```sh
+<plugin folder>/sandbox/orca-sbx-worker install            # links ~/.local/bin/orca-sbx-worker
+<plugin folder>/sandbox/orca-sbx-worker install --dir ~/bin
+```
+
+`install` only creates or replaces a link of this same command; it refuses to touch anything else. Until you run it, call the command by its path in the plugin folder: for an installed plugin `find ~/.config/orca/plugins -name orca-sbx-worker` prints it; for a development plugin it is the folder you loaded. Bots that cannot rely on `PATH` can use that path.
+
+### Text for the prompts of other bots
+
+Paste this in the instructions of any bot that starts workers:
+
+```text
+Starting workers: in a project that is in "Sandboxed projects", start every worker with
+`orca-sbx-worker --repo name:<project> --agent <claude|codex> --name <name> --spec-file <file> [--item <n>]`
+and never with `orca orchestration worker-start --worktree new-child`, which would run it outside
+the sandbox. Check that its output says `sandbox: inside`. If it fails with exit 3, the project is not
+sandboxed: ask the owner to add it; do not add --allow-unsandboxed on your own. If it fails with exit 4,
+the agent is waiting at a start-up menu: tell the owner, do not answer it for them.
+Do not use it for read-only reviews of a project that is not sandboxed, or for work outside projects
+(there is no sandbox to enter): start those workers as you would without it.
+```
 
 ## Use
 
@@ -185,8 +243,8 @@ Manage them with `sbx policy allow network <domain>`; the choice of policy is yo
 ```sh
 orca plugin validate .
 orca plugin check .
-orca plugin test .          # includes the five shell suites below
-bash tests/shims.sh && bash tests/daemon.sh && bash tests/broker.sh && bash tests/launch.sh && bash tests/build.sh
+orca plugin test .          # includes the six shell suites below
+bash tests/shims.sh && bash tests/daemon.sh && bash tests/broker.sh && bash tests/launch.sh && bash tests/build.sh && bash tests/worker.sh
 ```
 
 See [AGENTS.md](AGENTS.md) for the layout and rules and [docs/technical-report.md](docs/technical-report.md) for the findings behind the design. Source and issues: <https://github.com/erxonxi/orca-docker-sandboxes>. MIT licensed (see [LICENSE](LICENSE)).

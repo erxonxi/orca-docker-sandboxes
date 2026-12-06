@@ -124,7 +124,10 @@ TEMPLATE_FLAGS=()
 printf 'orca-sbx: creating sandbox %s for %s%s (%s)\n' "$SANDBOX" "$KIT" "${TEMPLATE:+ from template $TEMPLATE}" "${MOUNTS[*]}" >&2
 # The marker first: if it cannot be written, nothing is created.
 write_pending "$TEMPLATE" || die "cannot write the records of sandbox $SANDBOX in $OWNED; not creating it"
-timeout --kill-after=5 "$CREATE_TIMEOUT" sbx create --no-progress --name "$SANDBOX" "${SIZE_FLAGS[@]}" "${TEMPLATE_FLAGS[@]}" "$KIT" "${MOUNTS[@]}" >&2 ||
+# Never from the terminal: `timeout` runs sbx in a process group of its own, so when sbx reads the
+# terminal (it does for the claude kit) it is stopped by SIGTTIN and the launch hangs until the
+# create timeout. It needs no answers: everything it takes comes from its arguments.
+timeout --kill-after=5 "$CREATE_TIMEOUT" sbx create --no-progress --name "$SANDBOX" "${SIZE_FLAGS[@]}" "${TEMPLATE_FLAGS[@]}" "$KIT" "${MOUNTS[@]}" </dev/null >&2 ||
   die "could not create sandbox $SANDBOX; $(recovery_hint)"
 # The id comes from a listing by name; it is accepted only for a sandbox that mounts this folder.
 created_id=$(live_id "$SANDBOX") && [[ -n $created_id ]] || die "created sandbox $SANDBOX but could not read its id; $(recovery_hint)"

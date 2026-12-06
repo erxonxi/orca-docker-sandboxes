@@ -60,6 +60,8 @@ PY
     ;;
   'create '*)
     echo "$*" >>"$FIXTURE/calls"
+    # sbx must not read the terminal of the launch (a background process group is stopped by it).
+    readlink /proc/$$/fd/0 >"$FIXTURE/create-stdin"
     # The new sandbox exists from now on, with the plugin mount it was asked for.
     for arg in "$@"; do [[ $arg != *:/opt/orca-sbx:ro ]] || sed -i "s|\"[^\"]*:/opt/orca-sbx:ro\"|\"$arg\"|" "$FIXTURE/ls.json"; done
     cp "$FIXTURE/userhome/.local/state/orca-sbx/owned/orcasbx-test-codex.creating" "$FIXTURE/pending-at-create" 2>/dev/null || true
@@ -100,7 +102,7 @@ sandbox=orcasbx-test-codex
 
 # reset <plugin-folder-mounted-in-the-sandbox>
 reset() {
-  rm -f "$fixture"/{exec-args,exec-status,open-ports,calls,env-seen,env-mode,env-path,cmdline-leaks,exec-ready,fail-allow,hang,out,err}
+  rm -f "$fixture"/{exec-args,exec-status,open-ports,calls,create-stdin,env-seen,env-mode,env-path,cmdline-leaks,exec-ready,fail-allow,hang,out,err}
   rm -rf "$fixture"/obstacle-after-create "$fixture"/pending-at-create "$fixture"/swap-id-after-reads "$fixture"/id-reads "$fixture"/fail-sbx-rm
   rm -f "$fixture"/{fail-ls,fail-ls-for,bad-ls-json,hang-ls,fail-rm,fail-rm-late,hang-rm,gate,gate-hit,sbx-pid}
   rm -rf "$fixture/runtime"/* "$fixture/tmp"/* "$fixture/userhome/.local" "$fixture/userhome/.config"
@@ -126,6 +128,7 @@ record_id() { sed -n 's/^id //p' "$owned_dir/$sandbox"; }
 record_template_of() { sed -n 's/^template //p;s/^default-image$/default/p' "$owned_dir/$sandbox"; }
 runs() { ls -A "$fixture/runtime/orca-sbx/runs" 2>/dev/null || true; }
 
+agent_command=(codex --flag)
 # launch [env assignments...]: runs the agent launcher the way a shim does.
 launch() {
   (cd "$ws" && env -i FIXTURE="$fixture" HOME="$fixture/userhome" XDG_RUNTIME_DIR="$fixture/runtime" TMPDIR="$fixture/tmp" \
@@ -133,7 +136,7 @@ launch() {
     ORCA_AGENT_HOOK_PORT=4545 ORCA_AGENT_SESSION_ID=session-1 ORCA_TERMINAL_HANDLE=term-1 \
     ORCA_ENVIRONMENT=remote-test ORCA_PAIRING_CODE=fake-pairing-code ORCA_REMOTE_PAIRING=1 ORCA_CLAUDE_PROFILE_POINTER=/elsewhere \
     TERM=xterm "$@" \
-    bash "$sandbox_dir/orca-sbx-run" "$sandbox" codex codex --flag) >"$fixture/out" 2>"$fixture/err"
+    bash "$sandbox_dir/orca-sbx-run" "$sandbox" codex "${agent_command[@]}") >"$fixture/out" 2>"$fixture/err"
 }
 
 fail() { echo "FAIL: $1" >&2; sed 's/^/  stderr: /' "$fixture/err" >&2 || true; exit 1; }
@@ -781,8 +784,10 @@ status=0; launch ORCA_SBX_TEMPLATE=new-image:2 || status=$?
 
 # The marker is on disk, with the template, while sbx create runs.
 reset; echo "" >"$fixture/sandboxes"
-status=0; launch ORCA_SBX_TEMPLATE=new-image:2 || status=$?
+status=0; launch ORCA_SBX_TEMPLATE=new-image:2 <"$fixture/ls.json" || status=$?
 [[ $(cat "$fixture/pending-at-create") == new-image:2 ]] || fail "no pending marker with the template when sbx create ran"
+# The launch's own input is a file here, not /dev/null: sbx create must not be given it.
+[[ $(cat "$fixture/create-stdin") == /dev/null ]] || fail "sbx create was given the launch's input: $(cat "$fixture/create-stdin")"
 echo 'Template: a pending record blocks deletion, recreation and removal until it is completed or cleared'
 
 # A record that cannot be written after `sbx create` (an obstacle where it is published) fails the
@@ -929,6 +934,18 @@ reset
 status=0; launch || status=$?
 [[ $(tail -n 2 "$fixture/exec-args" | tr '\n' ' ') == 'codex --flag ' ]] || fail "the launcher changed the agent command: $(tail -n 2 "$fixture/exec-args" | tr '\n' ' ')"
 ! grep -q dangerously "$fixture/exec-args" || fail "a bypass flag reached the sbx command line on the host"
+# Orca puts its options (--plugin-dir for Claude's agent view) between the shim and the agent's name.
+args_after_entry() { sed -n '/orca-sbx-entry$/,$p' "$fixture/exec-args" | tail -n +2 | tr '\n' ' '; }
+for variant in '--plugin-dir /x/view codex --flag|codex --plugin-dir /x/view --flag ' \
+               '--plugin-dir /x/view /usr/bin/codex --flag|codex --plugin-dir /x/view --flag ' \
+               '--plugin-dir /x/view --flag|--plugin-dir /x/view --flag ' \
+               'codex --model codex|codex --model codex '; do
+  reset
+  read -r -a agent_command <<<"${variant%%|*}"
+  status=0; launch || status=$?
+  [[ $(args_after_entry) == "${variant#*|}" ]] || fail "options of Orca before the agent: expected '${variant#*|}', got '$(args_after_entry)'"
+done
+agent_command=(codex --flag)
 # Only the entry script, which runs inside the microVM, knows the flags.
 [[ $(grep -rl -e dangerously-skip-permissions -e dangerously-bypass-approvals "$sandbox_dir" "$sandbox_dir/../src" "$sandbox_dir/../templates" --exclude='*.test.ts' | tr '\n' ' ') == "$sandbox_dir/bin/orca-sbx-entry " ]] ||
   fail "a bypass flag is mentioned outside the entry script"
