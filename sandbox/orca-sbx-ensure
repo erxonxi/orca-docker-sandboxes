@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Creates the Docker Sandbox of the workspace in the current folder unless it exists.
+#
+#   orca-sbx-ensure <sandbox-name> <kit>
+#
+# Agent launches share a daemon per user and may race to create the same sandbox. A sandbox
+# whose /opt/orca-sbx mount points somewhere else than this plugin folder (the plugin moved or
+# was updated) is recreated, because mounts are fixed when the sandbox is created, but only if
+# orca-sbx has a record of creating it and no agent is running in it. The same goes for a sandbox
+# created from a different template than the one configured now (see configured_template). A
+# sandbox without such a record is used as it is when it mounts this folder, and never deleted.
+# See the lock protocol in orca-sbx-common.sh.
+set -euo pipefail
+
+SANDBOX=${1:?sandbox name}
+KIT=${2:?sbx kit}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=orca-sbx-common.sh
+source "$HERE/orca-sbx-common.sh"
+preflight sbx flock python3 git realpath timeout
+TEMPLATE=$(configured_template "$KIT")
+IN_SANDBOX_DIR=/opt/orca-sbx
+ORCA_DATA=${ORCA_USER_DATA_PATH:-$HOME/.config/orca}
+WORKSPACE=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+GIT_COMMON_DIR=$(git -C "$WORKSPACE" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+SIZE_FLAGS=()
+[[ -n "${SBX_WORKSPACE_CPUS:-}" ]] && SIZE_FLAGS+=(--cpus "$SBX_WORKSPACE_CPUS")
+[[ -n "${SBX_WORKSPACE_MEMORY:-}" ]] && SIZE_FLAGS+=(--memory "$SBX_WORKSPACE_MEMORY")
+
+read_only_if_present() {
+  [[ -d "$1" ]] && printf '%s\n' "$1${2:+:$2}:ro"
+  return 0
+}
+
+mounts() {
+  printf '%s\n' "$WORKSPACE"
+  # A worktree's .git points into the main checkout's .git: commits write there.
+  [[ -n "$GIT_COMMON_DIR" && "$GIT_COMMON_DIR" != "$WORKSPACE"/* ]] && printf '%s\n' "$GIT_COMMON_DIR"
+  printf '%s\n' "$HERE:$IN_SANDBOX_DIR:ro"
+  read_only_if_present "$HOME/.orca/agent-hooks" /home/agent/.orca/agent-hooks
+  read_only_if_present "$ORCA_DATA/claude-hook-plugin"
+  read_only_if_present "$ORCA_DATA/claude-agent-view"
+}
+
+# Under orca-sbx-run the sandbox lock is already held (and stays held until the agent has
+# registered); on its own this script takes it.
+mkdir -p "$LOCKS"
+if [[ ${ORCA_SBX_LOCK_HELD:-} != "$SANDBOX" ]]; then
+  exec 9>"$LOCKS/$SANDBOX.lock"
+  flock -w "$LOCK_TIMEOUT" 9 || die "timed out waiting for the lock of sandbox $SANDBOX"
+fi
+
+# orca-sbx may delete a sandbox only if it has a record, in the format of orca-sbx-common.sh, of
+# having created it, and the record names the id the sandbox has now. The name prefix proves
+# nothing, and neither does a mount of this plugin folder: anyone can pick the one or mount the
+# other. A sandbox without such a record (a bare id file from an earlier version, a damaged
+# record, none at all) is only used, never deleted or recreated.
+#
+# Creating is a transaction: <name>.creating is written before `sbx create` and removed after the
+# record (id and template, or default-image) is on disk and has been read back. While the marker
+# exists nothing is known about the sandbox, so nothing is deleted or recreated.
+PENDING=$OWNED/$SANDBOX.creating
+
+# write_pending: the marker, in one step (an obstacle at either path makes it fail).
+write_pending() {
+  mkdir -p "$OWNED" && printf '%s\n' "${1:-default-image}" >"$PENDING.new" && mv -T -f -- "$PENDING.new" "$PENDING"
+}
+recovery_hint() {
+  printf "to verify the sandbox and complete its record run '%s/orca-sbx-adopt %s %s'; to discard it run 'sbx rm %s' (this deletes its data) and remove %s" \
+    "$HERE" "$SANDBOX" "${TEMPLATE:-default}" "$SANDBOX" "$PENDING"
+}
+
+ensure_daemon
+existing=$(sbx_admin ls -q)
+if printf '%s\n' "$existing" | grep -Fx -- "$SANDBOX" >/dev/null; then
+  if pending_creation "$SANDBOX"; then
+    die "sandbox $SANDBOX was being created by an earlier launch that did not finish, so orca-sbx does not know what it was created from and will neither use nor delete it; $(recovery_hint)"
+  fi
+  mounted_from=$(sbx_admin ls --json | python3 "$HERE/orca-sbx-state.py" mount-source "$SANDBOX" "$IN_SANDBOX_DIR") ||
+    die "could not read the mounts of sandbox $SANDBOX"
+  # The folder may be reached through a symlink; compare where both really are.
+  stale=
+  if [[ -n $mounted_from && $(realpath -m -- "$mounted_from") == "$(realpath -- "$HERE")" ]]; then
+    if ! owned_by_orca_sbx "$SANDBOX"; then
+      # No valid record: used as it is, never deleted or recreated, nothing recorded.
+      if [[ -n $TEMPLATE || -e $OWNED/$SANDBOX || -L $OWNED/$SANDBOX ]]; then
+        warn "sandbox $SANDBOX has no valid orca-sbx record of its creation (file $OWNED/$SANDBOX), so its template is unknown and it is used as it is, not recreated. To record it as it is, run '$HERE/orca-sbx-adopt $SANDBOX ${TEMPLATE:-default}' (it keeps the data); to recreate it from '${TEMPLATE:-the default image}', run 'sbx rm $SANDBOX' (this deletes its data) and start the agent again"
+      fi
+      exit 0
+    fi
+    [[ $REC_TEMPLATE != "$TEMPLATE" ]] || exit 0
+    stale="was created from template '$REC_TEMPLATE', not '$TEMPLATE' (empty: the default image)"
+  else
+    stale="mounts the plugin from '${mounted_from:-nowhere}', not '$HERE'"
+  fi
+  [[ $SANDBOX == orcasbx-* ]] || die "sandbox $SANDBOX $stale and is not an orca-sbx sandbox; not recreating it"
+  owned_by_orca_sbx "$SANDBOX" ||
+    die "sandbox $SANDBOX $stale, but orca-sbx has no valid record of creating it (file $OWNED/$SANDBOX), so it will not be deleted. If you do not need it, run 'sbx rm $SANDBOX' and start the agent again"
+  [[ $(live_agents "$SANDBOX") == 0 ]] ||
+    die "sandbox $SANDBOX $stale, and has agents running; stop them and start this agent again"
+  # Everything that can be checked is checked before the first step that cannot be undone: the
+  # new records must be writable (this writes the marker the creation needs anyway) and the sandbox
+  # must still be the one the record names. `sbx rm` takes a name only, so the id is read again
+  # right before it; what remains is the instant between that read and the call.
+  id_before=$(live_id "$SANDBOX") || die "could not read the id of sandbox $SANDBOX; not removing it"
+  write_pending "$TEMPLATE" || die "cannot write the records of sandbox $SANDBOX in $OWNED; not removing it (nothing was changed)"
+  if ! { owned_by_orca_sbx "$SANDBOX" && [[ $(live_id "$SANDBOX") == "$id_before" ]]; }; then
+    rm -f -- "$PENDING"
+    die "sandbox $SANDBOX changed while it was being checked; not removing it"
+  fi
+  printf 'orca-sbx: sandbox %s %s; recreating it\n' "$SANDBOX" "$stale" >&2
+  if ! sbx_admin rm --force "$SANDBOX" >&2; then
+    # Still the same sandbox, untouched by us: the marker we wrote is not needed.
+    if owned_by_orca_sbx "$SANDBOX" && [[ $(live_id "$SANDBOX") == "$id_before" ]]; then rm -f -- "$PENDING"; fi
+    die "could not remove the outdated sandbox $SANDBOX"
+  fi
+  rm -f -- "$OWNED/$SANDBOX" "$OWNED/$SANDBOX.template" ||
+    die "removed sandbox $SANDBOX but could not delete its old record $OWNED/$SANDBOX; delete that file and start the agent again"
+fi
+mapfile -t MOUNTS < <(mounts)
+TEMPLATE_FLAGS=()
+# `missing`: an image loaded with `sbx template load` is used as it is; sbx's default would pull.
+[[ -z $TEMPLATE ]] || TEMPLATE_FLAGS+=(--template "$TEMPLATE" --pull missing)
+printf 'orca-sbx: creating sandbox %s for %s%s (%s)\n' "$SANDBOX" "$KIT" "${TEMPLATE:+ from template $TEMPLATE}" "${MOUNTS[*]}" >&2
+# The marker first: if it cannot be written, nothing is created.
+write_pending "$TEMPLATE" || die "cannot write the records of sandbox $SANDBOX in $OWNED; not creating it"
+timeout --kill-after=5 "$CREATE_TIMEOUT" sbx create --no-progress --name "$SANDBOX" "${SIZE_FLAGS[@]}" "${TEMPLATE_FLAGS[@]}" "$KIT" "${MOUNTS[@]}" >&2 ||
+  die "could not create sandbox $SANDBOX; $(recovery_hint)"
+# The id comes from a listing by name; it is accepted only for a sandbox that mounts this folder.
+created_id=$(live_id "$SANDBOX") && [[ -n $created_id ]] || die "created sandbox $SANDBOX but could not read its id; $(recovery_hint)"
+created_from=$(sbx_admin ls --json | python3 "$HERE/orca-sbx-state.py" mount-source "$SANDBOX" "$IN_SANDBOX_DIR") || created_from=
+[[ -n $created_from && $(realpath -m -- "$created_from") == "$(realpath -- "$HERE")" ]] ||
+  die "sandbox $SANDBOX is not the one that was just created (it mounts '${created_from:-nowhere}'); it is left as it is; $(recovery_hint)"
+write_record "$SANDBOX" "$created_id" "$TEMPLATE" || die "created sandbox $SANDBOX but could not record it in $OWNED; $(recovery_hint)"
+rm -f -- "$PENDING"
+if pending_creation "$SANDBOX"; then die "created and recorded sandbox $SANDBOX but could not remove $PENDING; remove it"; fi

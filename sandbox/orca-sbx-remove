@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Removes a Docker Sandbox of orca-sbx when its workspace is gone, under the same rules as the
+# recreation done by orca-sbx-ensure.
+#
+#   orca-sbx-remove <sandbox-name> [<expected-id>]
+#
+# It takes the sandbox's lock (see the lock protocol in orca-sbx-common.sh) and removes the
+# sandbox only if orca-sbx has a valid record of creating it (the id in it is the sandbox's id
+# now), no creation is pending (<name>.creating) and no agent is running in it. With
+# <expected-id> (the id the caller saw when it chose this sandbox) a sandbox that has been
+# replaced since is left alone. `sbx rm` takes a name only, so the id is read again right before
+# it; the instant between that read and the call remains. Exit status: 0 removed (or already
+# gone), 3 refused, anything else is an error. The reason is printed on stderr.
+set -euo pipefail
+
+SANDBOX=${1:?sandbox name}
+EXPECTED_ID=${2:-}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=orca-sbx-common.sh
+source "$HERE/orca-sbx-common.sh"
+preflight sbx flock python3 timeout
+
+[[ $SANDBOX =~ ^orcasbx-[A-Za-z0-9.-]+$ ]] || die "'$SANDBOX' is not the name of an orca-sbx sandbox"
+mkdir -p "$LOCKS"
+exec 9>"$LOCKS/$SANDBOX.lock"
+flock -w "${ORCA_SBX_REMOVE_LOCK_TIMEOUT:-30}" 9 || die "sandbox $SANDBOX is busy (its lock is held); not removing it"
+
+ensure_daemon
+existing=$(sbx_admin ls -q) || die "could not list the sandboxes; not removing $SANDBOX"
+if ! grep -Fxq -- "$SANDBOX" <<<"$existing"; then
+  forget_records "$SANDBOX"
+  exit 0
+fi
+refuse() { printf 'orca-sbx: %s\n' "$*" >&2; exit 3; }
+pending_creation "$SANDBOX" && refuse "sandbox $SANDBOX was being created by a launch that did not finish ($OWNED/$SANDBOX.creating), so it is not known what it holds; not removing it"
+owned_by_orca_sbx "$SANDBOX" ||
+  refuse "sandbox $SANDBOX has no valid record of having been created by orca-sbx (file $OWNED/$SANDBOX); not removing it"
+id_before=$(live_id "$SANDBOX") || die "could not read the id of sandbox $SANDBOX; not removing it"
+[[ -z $EXPECTED_ID || $id_before == "$EXPECTED_ID" ]] ||
+  refuse "sandbox $SANDBOX is not the one that was chosen for removal (its id changed); not removing it"
+[[ $(live_agents "$SANDBOX") == 0 ]] || refuse "sandbox $SANDBOX has agents running; not removing it"
+# Last check before the call that cannot be undone.
+owned_by_orca_sbx "$SANDBOX" && [[ $(live_id "$SANDBOX") == "$id_before" ]] ||
+  refuse "sandbox $SANDBOX changed while it was being checked; not removing it"
+sbx_admin rm --force "$SANDBOX" >&2 || die "could not remove sandbox $SANDBOX"
+forget_records "$SANDBOX"

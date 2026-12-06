@@ -1,0 +1,6 @@
+#!/bin/bash
+# Keep this process named after the agent while the runner waits for sbx. The interpreter is
+# /bin/bash on purpose: through `env` the kernel would name the process "bash", and Orca
+# recognises the agent by that name.
+# shellcheck source=../orca-sbx-run
+source "$(dirname "$0")/../orca-sbx-run" "${SBX_WORKSPACE_SANDBOX:?missing sandbox}" claude "$@"

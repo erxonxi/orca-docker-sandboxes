@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Builds the Node + pnpm template for one agent and hands it to sbx.
+#
+#   templates/node/build <claude|codex>
+#
+# 1. If Docker lacks orcasbx-base:<agent>, saves the image sbx runs for the agent under that name
+#    through a throwaway sandbox of this run (orcasbx-base-<agent>-<pid>-<random>) and loads it
+#    into Docker.
+# 2. Builds templates/node/Dockerfile on it as orcasbx-node:<agent>.
+# 3. Loads that image into sbx, where `sbx create --template` finds it.
+# The only sandbox it removes is the throwaway one this run created itself: a fixed name proves
+# nothing (anyone can pick it), so it never removes by name and never saves a sandbox it did not
+# create. Then run orca-sbx with that template:
+#   mkdir -p ~/.config/orca-sbx && echo orcasbx-node:<agent> >~/.config/orca-sbx/template-<agent>
+set -euo pipefail
+
+AGENT=${1:-}
+[[ $AGENT == claude || $AGENT == codex ]] || { echo "usage: ${0##*/} <claude|codex>" >&2; exit 2; }
+for tool in sbx docker mktemp timeout python3; do
+  command -v "$tool" >/dev/null || { echo "${0##*/}: $tool is required" >&2; exit 1; }
+done
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+STATE_PY=$HERE/../../sandbox/orca-sbx-state.py
+BASE_IMAGE=orcasbx-base:$AGENT
+IMAGE=orcasbx-node:$AGENT
+LIST_TIMEOUT=${ORCA_SBX_BUILD_LIST_TIMEOUT:-60}
+
+# Every external call is bounded, and killed for good a few seconds after the first signal.
+bounded() { local seconds=$1; shift; timeout --kill-after=5 "$seconds" "$@"; }
+abort() { echo "${0##*/}: $*" >&2; exit 1; }
+
+work=$(mktemp -d)
+# Unique per run. The sandbox is removed only if it is certain to be the one this run created:
+# its name was free before `sbx create`, and `created_id` (what sbx lists under that name right
+# after the creation) is still what it lists when the run ends. `sbx rm` takes a name only, so
+# the id is read again right before it; the instant between that read and the call remains.
+scratch=orcasbx-base-$AGENT-$$-$RANDOM
+attempted=0
+created_id=''
+pending_signal=0
+
+# scratch_id: prints the id sbx lists for the scratch sandbox; status 3: not listed.
+scratch_id() {
+  local listing
+  listing=$(bounded "$LIST_TIMEOUT" sbx ls --json </dev/null) || return 2
+  python3 -I "$STATE_PY" sandbox-id "$scratch" <<<"$listing"
+}
+
+cleanup() {
+  local status=$? failed=0 current=''
+  trap - EXIT INT TERM
+  if [[ -n $created_id ]]; then
+    current=$(scratch_id 2>/dev/null) || current=''
+    if [[ $current != "$created_id" ]]; then
+      echo "${0##*/}: sandbox $scratch is no longer the one this run created (id $created_id); it is left as it is" >&2
+      failed=1
+    elif ! bounded 120 sbx rm --force "$scratch" >/dev/null; then
+      echo "${0##*/}: could not remove the throwaway sandbox $scratch (id $created_id); remove it with: sbx rm $scratch" >&2
+      failed=1
+    fi
+  elif [[ $attempted == 1 ]]; then
+    echo "${0##*/}: the creation of the throwaway sandbox $scratch did not finish cleanly, so it is not certain that it is ours and it is left as it is; inspect it with 'sbx ls' and, only if you recognise it, remove it with: sbx rm $scratch" >&2
+    failed=1
+  fi
+  rm -rf -- "$work"
+  [[ $failed == 0 || $status != 0 ]] || status=1
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$work/workspace"
+
+# A listing that fails is not an empty listing, and a Docker that cannot answer is not an image
+# that is missing: without knowing, stop before anything is created.
+templates=$(bounded "$LIST_TIMEOUT" sbx template ls) || abort "could not list the sbx templates; not building"
+images=$(bounded "$LIST_TIMEOUT" docker image ls --quiet "$BASE_IMAGE") || abort "could not ask Docker for $BASE_IMAGE; not building"
+if [[ -z $images ]]; then
+  if grep -Eq "^docker.io/library/orcasbx-base +$AGENT " <<<"$templates"; then
+    echo "$BASE_IMAGE is in sbx but not in Docker: recovering it" >&2
+  fi
+  # Saving needs a sandbox, and the only one safe to save (and remove) is one created here.
+  status=0; scratch_id >/dev/null || status=$?
+  [[ $status == 3 ]] || abort "could not check that the name $scratch is free (status $status); not creating anything"
+  attempted=1
+  # A signal during the creation waits until its id is known, so the cleanup can act on it.
+  trap 'pending_signal=130' INT
+  trap 'pending_signal=143' TERM
+  bounded 900 sbx create --no-progress --name "$scratch" "$AGENT" "$work/workspace" || abort "could not create the throwaway sandbox $scratch"
+  created_id=$(scratch_id) || created_id=''
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [[ $pending_signal == 0 ]] || exit "$pending_signal"
+  [[ -n $created_id ]] || abort "created the throwaway sandbox $scratch but could not read its id"
+  attempted=0
+  confirm_scratch() { [[ $(scratch_id) == "$created_id" ]] || abort "sandbox $scratch is no longer the one this run created; not touching it"; }
+  confirm_scratch; bounded 120 sbx stop "$scratch"
+  # `template save` also keeps the image in sbx's store; the tar is what Docker can load.
+  confirm_scratch; bounded 900 sbx --no-input template save "$scratch" "$BASE_IMAGE" --output "$work/base.tar"
+  bounded 900 docker load --input "$work/base.tar"
+fi
+
+bounded 3600 docker build --tag "$IMAGE" --build-arg "BASE=$BASE_IMAGE" "$HERE"
+bounded 900 docker save --output "$work/image.tar" "$IMAGE"
+bounded 900 sbx template load "$work/image.tar"
+echo "built $IMAGE: set it with  echo $IMAGE >\"\${XDG_CONFIG_HOME:-\$HOME/.config}/orca-sbx/template-$AGENT\""

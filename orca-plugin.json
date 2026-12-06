@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "sbx-workspaces",
+  "name": "Sandbox Workspaces",
+  "version": "0.1.0",
+  "description": "Runs the claude and codex agents of chosen projects inside a Docker Sandbox (sbx) per workspace.",
+  "license": "MIT",
+  "homepage": "https://github.com/erxonxi/orca-docker-sandboxes",
+  "repository": "https://github.com/erxonxi/orca-docker-sandboxes",
+  "engines": {
+    "orca": ">=1.4.287"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "hooks": [
+      { "event": "agent.launch.before" }
+    ],
+    "events": [
+      { "on": "workspace.removed" }
+    ],
+    "settings": [
+      {
+        "key": "projects",
+        "title": "Sandboxed projects",
+        "description": "Comma-separated project names or ids whose claude and codex terminal agents run inside a sandbox. Empty: nothing is sandboxed.",
+        "type": "string",
+        "default": "",
+        "placeholder": "my-project, other-project"
+      }
+    ],
+    "panels": [
+      {
+        "id": "sandboxes",
+        "title": "Sandboxes",
+        "icon": "package",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "settings:own" },
+    { "kind": "storage:own" }
+  ]
+}

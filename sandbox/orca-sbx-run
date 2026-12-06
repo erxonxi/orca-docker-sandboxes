@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Runs an agent CLI inside the Docker Sandbox of the current Orca workspace.
+#
+#   orca-sbx-run <sandbox-name> <kit> <command> [args...]
+#
+# <kit> is the sbx agent the sandbox is created for (claude, codex); <command> is what Orca
+# would have run, usually the same agent with Orca's arguments.
+#
+# Orca starts this in the agent's terminal, in the workspace folder, with the agent's ORCA_*
+# environment. It creates the sandbox on first use, opens the two host ports the agent needs
+# (Orca's hook server and a per-launch `orca` broker) to that sandbox only, and runs the agent
+# there with the same arguments.
+set -euo pipefail
+
+SANDBOX=${1:?sandbox name}
+KIT=${2:?sbx kit}
+shift 2
+[[ $# -gt 0 ]] || { echo "orca-sbx: no command to run" >&2; exit 2; }
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=orca-sbx-common.sh
+source "$HERE/orca-sbx-common.sh"
+IN_SANDBOX_DIR=/opt/orca-sbx
+preflight sbx python3 flock timeout install
+github_https=$(github_https_setting)   # refuse a bad setting before anything is started
+bypass=$(bypass_setting)
+
+# Once the terminal shell has parsed the words, replace a host agent executable with the
+# one on the kit's PATH. Preserve leading env assignments and every argument after it.
+assignments=()
+while [[ ${1:-} =~ ^[a-zA-Z_][a-zA-Z_0-9]*= ]]; do
+  assignments+=("$1")
+  shift
+done
+if [[ ${1:-} == */"$KIT" ]]; then
+  shift
+  set -- "$KIT" "$@"
+fi
+set -- "${assignments[@]}" "$@"
+
+allow_host_port() {
+  local output
+  output=$(sbx_admin policy allow network --sandbox "$SANDBOX" "localhost:$1" 2>&1) ||
+    die "could not open host port $1 to sandbox $SANDBOX: $output"
+}
+
+# Registers this agent in the sandbox. Called with the sandbox lock held. The last agent's
+# leftovers (rules of agents that were killed) must be gone before a new one starts: if they
+# cannot be listed and removed, the policy cannot be verified and the launch stops.
+join_agents() {
+  if [[ $(live_agents "$SANDBOX") == 0 ]]; then
+    forget_localhost_rules "$SANDBOX" ||
+      die "could not verify that the network rules of sandbox $SANDBOX are clean; not starting the agent"
+  fi
+  : >"$(agents_dir "$SANDBOX")/$$"
+}
+
+broker_pid=
+broker_port=
+run_dir=
+joined=
+# shellcheck disable=SC2329  # runs from the EXIT trap
+cleanup() {
+  local clean=1 locked=1
+  [[ -z $broker_pid ]] || kill "$broker_pid" 2>/dev/null || true
+  [[ -z $run_dir ]] || rm -f -- "$run_dir/env"
+  if [[ -z $broker_port && -z $joined ]]; then  # nothing opened outside the run folder yet
+    exec 9>&-
+    [[ -z $run_dir ]] || rm -rf -- "$run_dir"
+    return 0
+  fi
+  # Cleanup closes anything open under the lock first: a second descriptor on the same lock
+  # file would wait for the first one forever.
+  exec 9>&-
+  exec 9>"$LOCKS/$SANDBOX.lock"
+  flock -w "$ADMIN_TIMEOUT" 9 || { warn "could not take the lock of sandbox $SANDBOX to clean up"; locked=; clean=; }
+  if [[ -n $locked ]]; then
+    if [[ -n $broker_port ]]; then
+      forget_host_port "$SANDBOX" "$broker_port" || { warn "the rule for the broker port $broker_port may be left open; the next launch will remove it"; clean=; }
+    fi
+    if [[ -n $joined ]]; then
+      rm -f -- "$(agents_dir "$SANDBOX")/$$"
+      if [[ $(live_agents "$SANDBOX") == 0 ]]; then
+        forget_localhost_rules "$SANDBOX" || { warn "network rules of sandbox $SANDBOX may be left open; the next launch will remove them"; clean=; }
+      fi
+    fi
+  elif [[ -n $joined ]]; then
+    rm -f -- "$(agents_dir "$SANDBOX")/$$"
+  fi
+  exec 9>&-
+  # A run folder that could not be cleaned keeps its owner, sandbox and port so that the next
+  # launch finishes the job; the secrets in it are already gone.
+  [[ -z $run_dir || -z $clean ]] || rm -rf -- "$run_dir"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Before any other sbx call, which would start the daemon inside this terminal.
+mkdir -p "$LOCKS"
+ensure_daemon
+
+# Anything an earlier launch left behind when it was killed (SIGKILL cannot be trapped).
+recover_orphans "$SANDBOX"
+
+mkdir -p "$(agents_dir "$SANDBOX")"
+run_dir=$(mktemp -d "$RUNS/run.XXXXXXXX")
+mkdir -m 700 "$run_dir/copies"
+printf '%s\n' "$SANDBOX" >"$run_dir/sandbox"
+printf '%s %s\n' "$$" "$(process_start "$$")" >"$run_dir/owner"
+
+# The lock of this sandbox is held from here until the agent has joined and its ports are open:
+# nobody can recreate the sandbox, or tidy its rules, in between.
+exec 9>"$LOCKS/$SANDBOX.lock"
+flock -w "$LOCK_TIMEOUT" 9 || die "timed out waiting for the lock of sandbox $SANDBOX"
+
+ORCA_SBX_LOCK_HELD=$SANDBOX "$HERE/orca-sbx-ensure" "$SANDBOX" "$KIT"
+
+# The broker may serve `orca` calls from the folders mounted writable in the sandbox only.
+broker_roots=$(sbx_admin ls --json | python3 "$HERE/orca-sbx-state.py" roots "$SANDBOX" | paste -sd: -) ||
+  die "could not read the mounts of sandbox $SANDBOX"
+[[ -n $broker_roots ]] || die "sandbox $SANDBOX has no writable folder mounted"
+
+join_agents
+joined=1
+
+export ORCA_SBX_BROKER_TOKEN
+ORCA_SBX_BROKER_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
+broker_out=$run_dir/broker.out
+broker_err=$run_dir/broker.err
+# The broker must not inherit the lock (it would hold it as long as it lives) and dies with
+# this process even on SIGKILL.
+ORCA_SBX_BROKER_ROOTS=$broker_roots ORCA_SBX_BROKER_COPY_DIR=$run_dir/copies ORCA_SBX_BROKER_PARENT=$$ \
+  python3 "$HERE/orca-broker.py" >"$broker_out" 2>"$broker_err" 9>&- &
+broker_pid=$!
+for _ in $(seq 50); do
+  [[ -s $broker_out ]] && break
+  kill -0 "$broker_pid" 2>/dev/null || break
+  sleep 0.1
+done
+broker_port=$(head -n1 "$broker_out")
+[[ $broker_port =~ ^[0-9]+$ ]] || die "the orca broker did not report a port (got \"$broker_port\"): $(cat "$broker_err")"
+kill -0 "$broker_pid" 2>/dev/null || die "the orca broker exited right after starting: $(cat "$broker_err")"
+
+# Written before the rule exists, so a launch killed in between is still recovered.
+printf '%s\n' "$broker_port" >"$run_dir/port"
+allow_host_port "$broker_port"
+[[ -z "${ORCA_AGENT_HOOK_PORT:-}" ]] || allow_host_port "$ORCA_AGENT_HOOK_PORT"
+
+# Secrets and the per-launch token go through a private file: `-e NAME=value` would show them
+# in `ps` and /proc/*/cmdline to every other user of the machine. It lives in this launch's
+# private folder, which the next launch removes if this one is killed without cleaning up.
+env_file=$run_dir/env
+install -m 600 /dev/null "$env_file"
+add_env() {
+  if [[ $2 == *$'\n'* ]]; then
+    printf 'orca-sbx: warning: not passing %s to the sandbox: its value spans several lines\n' "$1" >&2
+    return 0
+  fi
+  printf '%s=%s\n' "$1" "$2" >>"$env_file"
+}
+# Only what the agent's hooks and its identity need. Everything else Orca exports is kept on the
+# host, above all ORCA_ENVIRONMENT, ORCA_PAIRING_CODE and ORCA_REMOTE_PAIRING: they point the
+# `orca` client at another Orca server, and a sandbox must not hold that credential (it reaches
+# Orca only through the broker). ORCA_CLI_* and ORCA_SBX_* are set below.
+while IFS= read -r name; do
+  case "$name" in
+    ORCA_AGENT_SESSION_ID | ORCA_AGENT_SESSION_SPAWN_TOKEN | ORCA_TERMINAL_HANDLE | ORCA_STRUCTURED_SESSION | \
+      ORCA_USER_DATA_PATH | ORCA_APP_VERSION | \
+      ORCA_AGENT_HOOK_PORT | ORCA_AGENT_HOOK_TOKEN | ORCA_AGENT_HOOK_ENDPOINT | ORCA_AGENT_HOOK_VERSION | \
+      ORCA_AGENT_HOOK_ENV | ORCA_AGENT_HOOK_TRANSPORT | ORCA_AGENT_LAUNCH | ORCA_AGENT_LAUNCH_TOKEN | \
+      ORCA_AGENT_PANE | ORCA_PANE_KEY | ORCA_TAB_ID | ORCA_WORKTREE_ID | \
+      TERM | COLORTERM | LANG | LC_ALL) add_env "$name" "${!name}" ;;
+  esac
+done < <(compgen -e)
+add_env ORCA_CLI_COMMAND "$IN_SANDBOX_DIR/bin/orca"
+add_env ORCA_CLI_BIN_DIR "$IN_SANDBOX_DIR/bin"
+add_env ORCA_SBX_BROKER "host.docker.internal:$broker_port"
+add_env ORCA_SBX_BROKER_TOKEN "$ORCA_SBX_BROKER_TOKEN"
+add_env ORCA_SBX_SANDBOX "$SANDBOX"
+add_env ORCA_SBX_GITHUB_HTTPS "$github_https"
+add_env ORCA_SBX_BYPASS "$bypass"
+
+# Codex reads its hooks from its own home, which inside the sandbox is the kit's: hand it the
+# Orca entries of the host's hooks.json so Orca still sees the agent's state.
+if [[ "$KIT" == codex && -r "${CODEX_HOME:-$HOME/.codex}/hooks.json" ]]; then
+  if codex_hooks=$(python3 "$HERE/orca-codex-hooks.py" "${CODEX_HOME:-$HOME/.codex}/hooks.json"); then
+    add_env ORCA_SBX_CODEX_HOOKS "$codex_hooks"
+  else
+    echo "orca-sbx: warning: starting codex without Orca hooks; Orca will not see this agent's state" >&2
+  fi
+fi
+
+# Registered and ports open: other launches of this sandbox may go on. Nothing below may keep
+# the lock, least of all the agent.
+exec 9>&-
+
+tty_flags=(-i)
+[[ -t 0 && -t 1 ]] && tty_flags=(-it)
+
+set +e
+sbx exec "${tty_flags[@]}" --no-progress -w "$PWD" --env-file "$env_file" "$SANDBOX" \
+  "$IN_SANDBOX_DIR/bin/orca-sbx-entry" "$@"
+status=$?
+set -e
+# sbx exits 125 when it could not run the command (and when the daemon dies under a running
+# agent). Say so: Orca leaves the terminal at the host shell, and what it types next would go
+# there, not to an agent.
+if [[ $status == 125 ]]; then
+  printf 'orca-sbx: error: sbx could not run %s in sandbox %s (exit status 125; the message above says why).\norca-sbx: error: The agent is NOT running. Whatever is typed in this terminal now goes to the host shell, not to the agent.\n' "$KIT" "$SANDBOX" >&2
+fi
+exit "$status"

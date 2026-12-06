@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Records, on purpose, that a sandbox may be managed by orca-sbx, keeping its data.
+#
+#   orca-sbx-adopt <sandbox-name> <default|image-reference>
+#
+# For a sandbox that has no valid record (made by an earlier version, a damaged record) or whose
+# creation was interrupted (<name>.creating). It writes the record in the format of
+# orca-sbx-common.sh with the sandbox's id now and the template you say it was created from
+# ("default": the agent's own image), and removes the pending marker. Afterwards orca-sbx may
+# recreate it when the plugin folder or the template changes and remove it with its workspace,
+# so run it only for a sandbox you know orca-sbx made. It refuses a sandbox that does not mount
+# this plugin folder at /opt/orca-sbx.
+set -euo pipefail
+
+SANDBOX=${1:?sandbox name}
+TEMPLATE=${2:?default or the image reference the sandbox was created from}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=orca-sbx-common.sh
+source "$HERE/orca-sbx-common.sh"
+preflight sbx flock python3 timeout realpath
+
+[[ $SANDBOX =~ ^orcasbx-[A-Za-z0-9.-]+$ ]] || die "'$SANDBOX' is not the name of an orca-sbx sandbox"
+if [[ $TEMPLATE == default ]]; then
+  TEMPLATE=
+elif [[ ${#TEMPLATE} -gt 255 || ! $TEMPLATE =~ $TEMPLATE_PATTERN ]]; then
+  die "'$TEMPLATE' is not a valid image reference (or the word default)"
+fi
+mkdir -p "$LOCKS"
+exec 9>"$LOCKS/$SANDBOX.lock"
+flock -w "${ORCA_SBX_REMOVE_LOCK_TIMEOUT:-30}" 9 || die "sandbox $SANDBOX is busy (its lock is held)"
+
+ensure_daemon
+existing=$(sbx_admin ls -q) || die "could not list the sandboxes"
+grep -Fxq -- "$SANDBOX" <<<"$existing" || die "sandbox $SANDBOX does not exist"
+mounted_from=$(sbx_admin ls --json | python3 "$HERE/orca-sbx-state.py" mount-source "$SANDBOX" /opt/orca-sbx) || die "could not read the mounts of sandbox $SANDBOX"
+[[ -n $mounted_from && $(realpath -m -- "$mounted_from") == "$(realpath -- "$HERE")" ]] ||
+  die "sandbox $SANDBOX mounts the plugin from '${mounted_from:-nowhere}', not '$HERE'; it cannot be adopted (recreate it with 'sbx rm $SANDBOX')"
+id=$(live_id "$SANDBOX") && [[ -n $id ]] || die "could not read the id of sandbox $SANDBOX"
+write_record "$SANDBOX" "$id" "$TEMPLATE" || die "could not write the record of sandbox $SANDBOX in $OWNED"
+rm -f -- "$OWNED/$SANDBOX.creating" "$OWNED/$SANDBOX.template"
+if pending_creation "$SANDBOX"; then die "recorded sandbox $SANDBOX but could not remove $OWNED/$SANDBOX.creating; remove it"; fi
+printf 'orca-sbx: sandbox %s recorded (id %s, template %s)\n' "$SANDBOX" "$id" "${TEMPLATE:-default image}"

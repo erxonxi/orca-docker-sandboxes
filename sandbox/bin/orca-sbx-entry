@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Runs inside the sandbox. Orca's agent hooks post to 127.0.0.1:$ORCA_AGENT_HOOK_PORT, which
+# inside the microVM is the VM itself, so forward that port to the host before starting the agent.
+set -euo pipefail
+
+# `orca` inside the sandbox is the shim next to this script.
+PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd):$PATH"
+export PATH
+
+if [[ -n "${ORCA_AGENT_HOOK_PORT:-}" ]] && ! command -v socat >/dev/null 2>&1; then
+  echo "orca-sbx: warning: socat is missing in this sandbox image; Orca will not see this agent's state" >&2
+elif [[ -n "${ORCA_AGENT_HOOK_PORT:-}" ]] &&
+  ! (exec 3<>"/dev/tcp/127.0.0.1/${ORCA_AGENT_HOOK_PORT}") 2>/dev/null; then
+  socat "TCP-LISTEN:${ORCA_AGENT_HOOK_PORT},bind=127.0.0.1,reuseaddr,fork" \
+    "TCP:host.docker.internal:${ORCA_AGENT_HOOK_PORT}" </dev/null >/dev/null 2>&1 &
+  for _ in $(seq 50); do
+    (exec 3<>"/dev/tcp/127.0.0.1/${ORCA_AGENT_HOOK_PORT}") 2>/dev/null && break
+    sleep 0.1
+  done
+fi
+
+# The sandbox network has no SSH to GitHub (port 22 is closed) and the proxy authenticates only
+# HTTPS, so git@github.com:o/r and ssh://git@github.com/o/r become https://github.com/o/r. The
+# rewrite lives in this process's environment (GIT_CONFIG_COUNT/KEY_n/VALUE_n), not in any git
+# config file, so the repository's .git/config on the host stays as it is. Entries the sandbox
+# already defines keep their numbers; ours follow them.
+if [[ ${ORCA_SBX_GITHUB_HTTPS:-1} != 0 ]]; then
+  git_config_count=${GIT_CONFIG_COUNT:-0}
+  [[ $git_config_count =~ ^[0-9]+$ ]] || git_config_count=0
+  git_config_count=$((10#$git_config_count))
+  for github_ssh in 'git@github.com:' 'ssh://git@github.com/'; do
+    export "GIT_CONFIG_KEY_$git_config_count=url.https://github.com/.insteadOf"
+    export "GIT_CONFIG_VALUE_$git_config_count=$github_ssh"
+    git_config_count=$((git_config_count + 1))
+  done
+  export GIT_CONFIG_COUNT=$git_config_count
+fi
+unset ORCA_SBX_GITHUB_HTTPS
+
+# The hooks come from the host's own hooks.json, vetted by Orca there; this sandbox has no
+# record of trusting them, so Codex runs them without asking for that trust again.
+codex_hooks_trusted=
+if [[ -n "${ORCA_SBX_CODEX_HOOKS:-}" ]]; then
+  printf '%s\n' "$ORCA_SBX_CODEX_HOOKS" >"${CODEX_HOME:-$HOME/.codex}/hooks.json"
+  unset ORCA_SBX_CODEX_HOOKS
+  codex_hooks_trusted=1
+fi
+
+# Bypass mode. The microVM is the security boundary (README, "Bypass mode"), so nobody should have
+# to approve commands inside it: the agent starts with its permission prompts off. This script runs
+# only inside the sandbox; the host's agents are never touched. Default on, off with
+# ORCA_SBX_BYPASS=0 (the launcher validates and passes it).
+bypass=${ORCA_SBX_BYPASS:-1}
+unset ORCA_SBX_BYPASS
+
+# The command is [VAR=value ...] <agent> [arguments]. Flags go right after the agent.
+leading=()
+while [[ $# -gt 0 && $1 =~ ^[A-Za-z_][A-Za-z_0-9]*= ]]; do
+  leading+=("$1")
+  shift
+done
+agent=${1:-}
+if [[ $# -gt 0 ]]; then shift; fi
+agent_flags=()
+agent_args=("$@")
+
+if [[ $agent == claude && $bypass != 0 ]]; then
+  # Claude's kit already accepts the one-time "Bypass Permissions mode" dialog in the sandbox's
+  # own settings, so nothing needs to be preconfigured.
+  has_flag=
+  for argument in "$@"; do
+    [[ $argument == --dangerously-skip-permissions ]] && has_flag=1
+  done
+  [[ -n $has_flag ]] || agent_flags+=(--dangerously-skip-permissions)
+elif [[ $agent == codex ]]; then
+  if [[ $bypass != 0 ]]; then
+    # Orca may bring its own approval policy or sandbox mode; they conflict with the bypass flag,
+    # so they go, in every spelling Codex accepts (-a x, -ax, --ask-for-approval x and =x, the same
+    # for -s/--sandbox), along with --full-auto and --yolo, which the bypass flag replaces. Nothing
+    # after a bare `--` is an option.
+    agent_args=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --)
+          agent_args+=("$@")
+          break
+          ;;
+        -a | -s | --ask-for-approval | --sandbox) [[ $# -gt 1 ]] && shift ;;
+        --ask-for-approval=* | --sandbox=* | --full-auto | --yolo | --dangerously-bypass-approvals-and-sandbox) ;;
+        -[as]*)
+          # -ax and -sx carry their value; anything with whitespace is a prompt, not an option.
+          if [[ ! $1 =~ ^-[as][^[:space:]]+$ ]]; then agent_args+=("$1"); fi
+          ;;
+        *) agent_args+=("$1") ;;
+      esac
+      shift
+    done
+    agent_flags+=(--dangerously-bypass-approvals-and-sandbox)
+  fi
+  [[ -z $codex_hooks_trusted ]] || agent_flags+=(--dangerously-bypass-hook-trust)
+fi
+
+set -- "${leading[@]}"
+[[ -z $agent ]] || set -- "$@" "$agent" "${agent_flags[@]}" "${agent_args[@]}"
+
+# env runs a command that starts with VAR=value assignments too.
+exec env "$@"

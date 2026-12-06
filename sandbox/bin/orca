@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""`orca` inside the sandbox: forwards the call to the host broker and replays its result."""
+import http.client
+import json
+import os
+import sys
+
+broker = os.environ.get("ORCA_SBX_BROKER", "")
+token = os.environ.get("ORCA_SBX_BROKER_TOKEN", "")
+if not broker or not token:
+    sys.exit("orca (sandbox): no broker; this agent was not started by orca-sbx")
+
+host, _, port = broker.rpartition(":")
+if not port.isdigit():
+    sys.exit(f"orca (sandbox): invalid broker address {broker!r}")
+request = {"argv": sys.argv[1:], "cwd": os.getcwd()}
+# Only `--spec-file -` and the like read stdin; an agent's tool shell may hold it open forever.
+if "-" in sys.argv[1:]:
+    request["stdin"] = sys.stdin.read()
+
+connection = http.client.HTTPConnection(host, int(port), timeout=3700)
+connection.request(
+    "POST",
+    "/orca",
+    body=json.dumps(request),
+    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+)
+response = connection.getresponse()
+body = json.loads(response.read() or b"{}")
+if response.status != 200:
+    sys.exit(f"orca (sandbox): broker {body.get('error') or 'refused the call'} ({response.status})")
+sys.stdout.write(body.get("stdout", ""))
+sys.stderr.write(body.get("stderr", ""))
+sys.exit(body.get("code", 1))
